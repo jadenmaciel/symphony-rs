@@ -2,19 +2,21 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
 };
 use symphony_core::{
     config::CodexConfig,
-    scheduler::{AgentAssignment, AgentDriver, AgentOutcome},
+    scheduler::{AgentAssignment, AgentDriver, AgentOutcome, ExecutionTarget},
 };
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::Mutex,
+    time::{Duration, timeout},
 };
 
 #[derive(Debug, Error)]
@@ -58,12 +60,14 @@ pub struct CodexAppServer {
     child: Child,
     stdin: Mutex<ChildStdin>,
     stdout: Mutex<BufReader<ChildStdout>>,
+    pending_events: Mutex<VecDeque<JsonRpcMessage>>,
     next_id: AtomicU64,
 }
 
 impl CodexAppServer {
-    pub async fn spawn() -> Result<Self, CodexError> {
-        let mut child = Command::new("codex")
+    pub async fn spawn(config: &CodexConfig) -> Result<Self, CodexError> {
+        let command = config.command.as_deref().unwrap_or("codex");
+        let mut child = Command::new(command)
             .arg("app-server")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -75,19 +79,21 @@ impl CodexAppServer {
             child,
             stdin: Mutex::new(stdin),
             stdout: Mutex::new(BufReader::new(stdout)),
+            pending_events: Mutex::new(VecDeque::new()),
             next_id: AtomicU64::new(1),
         };
-        server.initialize().await?;
+        server.initialize(config.initialize_timeout_ms).await?;
         Ok(server)
     }
 
-    pub async fn initialize(&self) -> Result<(), CodexError> {
-        self.request(
+    pub async fn initialize(&self, timeout_ms: Option<u64>) -> Result<(), CodexError> {
+        self.request_with_timeout(
             "initialize",
             json!({
                 "clientInfo": {"name": "symphony", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"experimentalApi": true}
             }),
+            timeout_ms,
         )
         .await?;
         self.notify("initialized", json!({})).await?;
@@ -102,7 +108,7 @@ impl CodexAppServer {
     ) -> Result<String, CodexError> {
         let mut params = json!({
             "cwd": cwd,
-            "sandbox": config.sandbox,
+            "sandbox": config.thread_sandbox.clone().unwrap_or_else(|| config.sandbox.clone()),
             "approvalPolicy": config.approval_policy,
             "dynamicTools": dynamic_tools,
             "experimentalRawEvents": false
@@ -123,17 +129,19 @@ impl CodexAppServer {
         thread_id: &str,
         input: &str,
         tool_handler: Option<&dyn DynamicToolHandler>,
+        timeout_ms: Option<u64>,
     ) -> Result<(), CodexError> {
-        self.request(
+        self.request_with_timeout(
             "turn/start",
             json!({
                 "threadId": thread_id,
                 "input": [{"type": "text", "text": input}]
             }),
+            timeout_ms,
         )
         .await?;
         loop {
-            let message = self.read_message().await?;
+            let message = self.read_next_message().await?;
             match (message.method.as_deref(), message.id.clone()) {
                 (Some("turn/completed"), _) => return Ok(()),
                 (Some("item/commandExecution/requestApproval"), Some(id))
@@ -170,6 +178,15 @@ impl CodexAppServer {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, CodexError> {
+        self.request_with_timeout(method, params, None).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, CodexError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         self.write_message(&JsonRpcMessage {
             jsonrpc: "2.0".to_string(),
@@ -181,7 +198,16 @@ impl CodexAppServer {
         })
         .await?;
         loop {
-            let message = self.read_message().await?;
+            let message = if let Some(ms) = timeout_ms {
+                timeout(Duration::from_millis(ms), self.read_next_message())
+                    .await
+                    .map_err(|_| CodexError::Rpc {
+                        method: method.to_string(),
+                        message: "request timed out".to_string(),
+                    })??
+            } else {
+                self.read_next_message().await?
+            };
             if message.id == Some(json!(id)) {
                 if let Some(error) = message.error {
                     return Err(CodexError::Rpc {
@@ -191,11 +217,16 @@ impl CodexAppServer {
                 }
                 return Ok(message.result.unwrap_or(Value::Null));
             }
-            if let (Some(id), Some(method)) = (message.id, message.method.as_deref())
+            if let (Some(id), Some(method)) = (message.id.clone(), message.method.as_deref())
                 && (method.contains("requestApproval") || method.contains("requestUserInput"))
             {
                 self.respond_error(id, "Symphony cannot service request during synchronous RPC")
                     .await?;
+                continue;
+            }
+            if Self::should_queue_during_request(&message) {
+                let mut pending = self.pending_events.lock().await;
+                pending.push_back(message);
             }
         }
     }
@@ -255,6 +286,25 @@ impl CodexAppServer {
             return Err(CodexError::Closed);
         }
         Ok(serde_json::from_str(&line)?)
+    }
+
+    async fn read_next_message(&self) -> Result<JsonRpcMessage, CodexError> {
+        if let Some(message) = self.pending_events.lock().await.pop_front() {
+            return Ok(message);
+        }
+        self.read_message().await
+    }
+
+    fn should_queue_during_request(message: &JsonRpcMessage) -> bool {
+        matches!(
+            message.method.as_deref(),
+            Some("item/tool/call")
+                | Some("turn/completed")
+                | Some("turn/started")
+                | Some("turn/errored")
+                | Some("item/started")
+                | Some("item/completed")
+        )
     }
 }
 
@@ -316,7 +366,7 @@ impl CodexDriver {
 #[async_trait]
 impl AgentDriver for CodexDriver {
     async fn start_issue(&self, assignment: AgentAssignment) -> anyhow::Result<AgentOutcome> {
-        let server = CodexAppServer::spawn().await?;
+        let server = spawn_server_for_assignment(&self.config, &assignment).await?;
         let thread = server
             .thread_start(
                 assignment.workspace,
@@ -329,7 +379,12 @@ impl AgentDriver for CodexDriver {
             assignment.prompt, assignment.issue.identifier, assignment.issue.title
         );
         match server
-            .turn_start(&thread, &input, self.tool_handler.as_deref())
+            .turn_start(
+                &thread,
+                &input,
+                self.tool_handler.as_deref(),
+                self.config.turn_timeout_ms,
+            )
             .await
         {
             Ok(()) => Ok(AgentOutcome::Completed),
@@ -340,6 +395,51 @@ impl AgentDriver for CodexDriver {
     async fn interrupt_issue(&self, _issue_identifier: &str) -> anyhow::Result<()> {
         Ok(())
     }
+}
+
+async fn spawn_server_for_assignment(
+    config: &CodexConfig,
+    assignment: &AgentAssignment,
+) -> Result<CodexAppServer, CodexError> {
+    let command = config.command.as_deref().unwrap_or("codex");
+    let mut cmd = match &assignment.target {
+        ExecutionTarget::Local => {
+            let mut c = Command::new(command);
+            c.current_dir(&assignment.workspace)
+                .arg("app-server")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::inherit());
+            c
+        }
+        ExecutionTarget::Ssh {
+            host,
+            workspace_root,
+        } => {
+            let remote_cwd = workspace_root.join(&assignment.issue.identifier);
+            let remote_cmd = format!("cd {} && {} app-server", remote_cwd.display(), command);
+            let mut c = Command::new("ssh");
+            c.arg("-T")
+                .arg(host)
+                .arg(remote_cmd)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::inherit());
+            c
+        }
+    };
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take().ok_or(CodexError::MissingStdin)?;
+    let stdout = child.stdout.take().ok_or(CodexError::MissingStdout)?;
+    let server = CodexAppServer {
+        child,
+        stdin: Mutex::new(stdin),
+        stdout: Mutex::new(BufReader::new(stdout)),
+        pending_events: Mutex::new(VecDeque::new()),
+        next_id: AtomicU64::new(1),
+    };
+    server.initialize(config.initialize_timeout_ms).await?;
+    Ok(server)
 }
 
 pub fn linear_graphql_tool_spec() -> Value {

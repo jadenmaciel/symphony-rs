@@ -1,5 +1,6 @@
 use crate::{
-    config::Config,
+    config::{Config, render_template},
+    hooks::run_hook,
     issue::{Issue, IssueStateKind},
     workspace::WorkspaceManager,
 };
@@ -12,6 +13,7 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::RwLock;
+use tracing::warn;
 
 #[async_trait]
 pub trait AgentDriver: Send + Sync {
@@ -24,6 +26,17 @@ pub struct AgentAssignment {
     pub issue: Issue,
     pub workspace: PathBuf,
     pub prompt: String,
+    pub target: ExecutionTarget,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionTarget {
+    Local,
+    Ssh {
+        host: String,
+        workspace_root: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +44,7 @@ pub enum AgentOutcome {
     Completed,
     Failed(String),
     Interrupted,
+    HostCapacityExhausted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +84,7 @@ pub enum SchedulerEvent {
     InterruptedTerminal(String),
     Completed(String),
     Failed(String),
+    SkippedHostCapacity(String),
 }
 
 #[derive(Clone)]
@@ -145,6 +160,11 @@ impl Scheduler {
 
         for identifier in to_interrupt {
             driver.interrupt_issue(&identifier).await?;
+            self.run_post_hook(
+                self.config.hooks.terminal_cleanup.as_deref(),
+                "terminal_cleanup",
+            )
+            .await;
             events.push(SchedulerEvent::InterruptedTerminal(identifier));
         }
 
@@ -164,19 +184,55 @@ impl Scheduler {
                 continue;
             }
             let workspace = self.workspace.prepare(&issue)?;
-            let prompt = self
-                .config
-                .agent
-                .prompt
-                .clone()
-                .unwrap_or_else(|| "Work the assigned issue.".to_string());
+            let attempts = self
+                .state
+                .read()
+                .await
+                .runs
+                .get(&issue.identifier)
+                .map(|run| run.attempts + 1)
+                .unwrap_or(1);
+            let template = if attempts > 1 {
+                self.config.agent.continuation_prompt.as_ref()
+            } else {
+                self.config.agent.prompt.as_ref()
+            }
+            .map(String::as_str)
+            .unwrap_or("Work the assigned issue {{issue}} attempt {{attempt}}.");
+            let mut vars = BTreeMap::new();
+            vars.insert("issue", issue.identifier.clone());
+            vars.insert("attempt", attempts.to_string());
+            let prompt = render_template(template, &vars)?;
+            if let Some(command) = &self.config.hooks.prepare
+                && let Err(err) = self.run_hook(command, "prepare").await
+            {
+                {
+                    let mut state = self.state.write().await;
+                    state.runs.insert(
+                        issue.identifier.clone(),
+                        RunRecord {
+                            issue_identifier: issue.identifier.clone(),
+                            status: RunStatus::Failed,
+                            attempts,
+                            started_at: now,
+                            updated_at: now,
+                            next_retry_at: Some(
+                                now + chrono::Duration::seconds(
+                                    self.config.polling.retry_initial_seconds as i64,
+                                ),
+                            ),
+                            workspace: workspace.clone(),
+                            last_error: Some(err),
+                        },
+                    );
+                }
+                self.run_post_hook(self.config.hooks.failure.as_deref(), "failure")
+                    .await;
+                events.push(SchedulerEvent::Failed(issue.identifier.clone()));
+                continue;
+            }
             {
                 let mut state = self.state.write().await;
-                let attempts = state
-                    .runs
-                    .get(&issue.identifier)
-                    .map(|run| run.attempts + 1)
-                    .unwrap_or(1);
                 state.runs.insert(
                     issue.identifier.clone(),
                     RunRecord {
@@ -197,9 +253,33 @@ impl Scheduler {
                     issue: issue.clone(),
                     workspace,
                     prompt,
+                    target: ExecutionTarget::Local,
                 })
                 .await?;
+            if outcome == AgentOutcome::HostCapacityExhausted {
+                let mut state = self.state.write().await;
+                state.runs.remove(&issue.identifier);
+                events.push(SchedulerEvent::SkippedHostCapacity(issue.identifier));
+                continue;
+            }
             self.record_outcome(&issue.identifier, outcome).await;
+            if let Some(run) = self.state.read().await.runs.get(&issue.identifier) {
+                match run.status {
+                    RunStatus::Completed => {
+                        self.run_post_hook(self.config.hooks.success.as_deref(), "success")
+                            .await;
+                    }
+                    RunStatus::Failed => {
+                        self.run_post_hook(self.config.hooks.failure.as_deref(), "failure")
+                            .await;
+                    }
+                    RunStatus::Interrupted => {
+                        self.run_post_hook(self.config.hooks.failure.as_deref(), "failure")
+                            .await;
+                    }
+                    RunStatus::Running => {}
+                }
+            }
             match self
                 .state
                 .read()
@@ -219,6 +299,9 @@ impl Scheduler {
     }
 
     async fn is_unblocked(&self, issue: &Issue) -> bool {
+        if issue.state_kind != IssueStateKind::Todo {
+            return true;
+        }
         let state = self.state.read().await;
         issue.is_runnable(&state.terminal)
     }
@@ -242,7 +325,14 @@ impl Scheduler {
                     .is_some_and(|running_issue| running_issue.state_name == issue.state_name)
             })
             .count();
-        same_state < self.config.polling.max_concurrent_agents_per_state
+        let per_state = self
+            .config
+            .agent
+            .max_concurrent_agents_by_state
+            .get(&issue.state_name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(self.config.polling.max_concurrent_agents_per_state);
+        same_state < per_state
     }
 
     async fn retry_ready(&self, issue: &Issue, now: DateTime<Utc>) -> bool {
@@ -279,7 +369,28 @@ impl Scheduler {
                     run.next_retry_at =
                         Some(run.updated_at + chrono::Duration::seconds(delay as i64));
                 }
+                AgentOutcome::HostCapacityExhausted => {}
             }
+        }
+    }
+
+    async fn run_hook(&self, command: &str, phase: &str) -> Result<(), String> {
+        let timeout_seconds = self.config.hooks.timeout_seconds.unwrap_or(30);
+        run_hook(
+            command,
+            &self.config.workspace.root,
+            std::time::Duration::from_secs(timeout_seconds),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| format!("{phase} hook failed: {err}"))
+    }
+
+    async fn run_post_hook(&self, command: Option<&str>, phase: &str) {
+        if let Some(command) = command
+            && let Err(err) = self.run_hook(command, phase).await
+        {
+            warn!(phase, error = %err, "post-run hook failed");
         }
     }
 }
@@ -292,6 +403,7 @@ mod tests {
 
     struct FakeDriver {
         started: Mutex<Vec<String>>,
+        host_capacity_exhausted: bool,
     }
 
     #[async_trait]
@@ -301,7 +413,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(assignment.issue.identifier);
-            Ok(AgentOutcome::Completed)
+            if self.host_capacity_exhausted {
+                Ok(AgentOutcome::HostCapacityExhausted)
+            } else {
+                Ok(AgentOutcome::Completed)
+            }
         }
 
         async fn interrupt_issue(&self, _issue_identifier: &str) -> anyhow::Result<()> {
@@ -335,6 +451,7 @@ mod tests {
         let scheduler = Scheduler::new(config);
         let driver = FakeDriver {
             started: Mutex::new(Vec::new()),
+            host_capacity_exhausted: false,
         };
         scheduler
             .reconcile(
@@ -350,5 +467,24 @@ mod tests {
             *driver.started.lock().unwrap(),
             vec!["HIGH-1".to_string(), "LOW-1".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn emits_host_capacity_skip_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.workspace.root = dir.path().to_path_buf();
+        let scheduler = Scheduler::new(config);
+        let driver = FakeDriver {
+            started: Mutex::new(Vec::new()),
+            host_capacity_exhausted: true,
+        };
+        let events = scheduler
+            .reconcile(vec![issue("HIGH-1", Priority::High)], &driver)
+            .await
+            .unwrap();
+        assert!(events.iter().any(
+            |event| matches!(event, SchedulerEvent::SkippedHostCapacity(id) if id == "HIGH-1")
+        ));
     }
 }

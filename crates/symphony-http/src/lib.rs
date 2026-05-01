@@ -106,6 +106,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use http::{Request, StatusCode};
+    use symphony_core::issue::{Issue, IssueStateKind, Priority};
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -126,5 +127,107 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn root_and_method_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = symphony_core::Config::default();
+        config.workspace.root = dir.path().to_path_buf();
+        let scheduler = Scheduler::new(config);
+        let (tx, _) = broadcast::channel(1);
+        let app = router(HttpState::new(scheduler, tx));
+
+        let root = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(root.status(), StatusCode::OK);
+
+        let not_allowed = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn issue_lookup_hit_and_miss_and_refresh() {
+        struct Driver;
+        #[async_trait::async_trait]
+        impl symphony_core::AgentDriver for Driver {
+            async fn start_issue(
+                &self,
+                _assignment: symphony_core::scheduler::AgentAssignment,
+            ) -> anyhow::Result<symphony_core::scheduler::AgentOutcome> {
+                Ok(symphony_core::scheduler::AgentOutcome::Completed)
+            }
+            async fn interrupt_issue(&self, _issue_identifier: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = symphony_core::Config::default();
+        config.workspace.root = dir.path().to_path_buf();
+        let scheduler = Scheduler::new(config);
+        let issue = Issue {
+            id: "1".into(),
+            identifier: "ISSUE-1".into(),
+            title: "t".into(),
+            state_name: "In Progress".into(),
+            state_kind: IssueStateKind::Active,
+            priority: Priority::High,
+            created_at: chrono::Utc::now(),
+            labels: Default::default(),
+            blocked_by: Default::default(),
+        };
+        scheduler.reconcile(vec![issue], &Driver).await.unwrap();
+
+        let (tx, _) = broadcast::channel(1);
+        let app = router(HttpState::new(scheduler, tx));
+
+        let hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/ISSUE-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit.status(), StatusCode::OK);
+
+        let miss = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/ISSUE-404")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+
+        let refresh = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refresh.status(), StatusCode::OK);
     }
 }

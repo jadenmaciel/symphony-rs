@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use graphql_parser::parse_query;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -21,6 +21,8 @@ pub enum LinearError {
     InvalidGraphql(String),
     #[error("Linear HTTP error: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("invalid Linear auth header")]
+    InvalidAuthHeader,
 }
 
 #[async_trait]
@@ -56,27 +58,30 @@ impl LinearClient {
             .http
             .post(&self.config.url)
             .header(CONTENT_TYPE, "application/json")
-            .header(
-                AUTHORIZATION,
-                format!(
-                    "Bearer {}",
-                    self.config
-                        .token
-                        .as_deref()
-                        .ok_or(LinearError::MissingToken)?
-                ),
-            )
+            .header(AUTHORIZATION, self.auth_header_value()?)
             .json(&json!({
                 "query": query,
                 "variables": variables.unwrap_or(Value::Object(Default::default())),
             }))
             .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
             .await?;
-        let success = response.get("errors").is_none();
+        let status_ok = response.status().is_success();
+        let raw_body = response.text().await?;
+        let response = serde_json::from_str::<Value>(&raw_body).unwrap_or_else(
+            |_| json!({"errors":[{"message":"non-json response from Linear"}], "raw": raw_body}),
+        );
+        let success = status_ok && response.get("errors").is_none();
         Ok(LinearToolResult { success, response })
+    }
+
+    fn auth_header_value(&self) -> Result<HeaderValue, LinearError> {
+        let token = self
+            .config
+            .api_key
+            .as_deref()
+            .or(self.config.token.as_deref())
+            .ok_or(LinearError::MissingToken)?;
+        HeaderValue::from_str(token).map_err(|_| LinearError::InvalidAuthHeader)
     }
 
     async fn query_issues(&self, ids: Option<&[String]>) -> Result<Vec<Issue>, LinearError> {
@@ -86,8 +91,13 @@ impl LinearClient {
             LIST_QUERY
         };
         let mut variables = serde_json::Map::new();
-        if let Some(project_slug_id) = &self.config.project_slug_id {
-            variables.insert("projectSlugId".to_string(), json!(project_slug_id));
+        if let Some(project_slug) = self
+            .config
+            .project_slug
+            .as_ref()
+            .or(self.config.project_slug_id.as_ref())
+        {
+            variables.insert("projectSlugId".to_string(), json!(project_slug));
         }
         if let Some(ids) = ids {
             variables.insert("ids".to_string(), json!(ids));
@@ -259,6 +269,10 @@ query SymphonyRefreshIssues($ids: [ID!], $first: Int!) {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     #[test]
     fn validates_exactly_one_operation() {
@@ -288,5 +302,69 @@ mod tests {
         assert_eq!(issues[0].priority, Priority::High);
         assert!(issues[0].labels.contains("backend"));
         assert!(issues[0].blocked_by.contains("AGE-0"));
+    }
+
+    async fn serve_once(body: Value, status: &str, expected_auth: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let n = stream.read(&mut request).await.unwrap();
+            let text = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+            assert!(text.contains("authorization:"));
+            assert!(text.contains(&expected_auth.to_ascii_lowercase()));
+            let body_text = serde_json::to_string(&body).unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body_text.len(),
+                body_text
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn graphql_errors_pass_through_with_success_false() {
+        let cfg = TrackerConfig {
+            api_key: Some("lin_api_key".to_string()),
+            url: serve_once(
+                json!({"errors":[{"message":"bad query"}]}),
+                "200 OK",
+                "lin_api_key",
+            )
+            .await,
+            ..Default::default()
+        };
+        let client = LinearClient::new(cfg).unwrap();
+        let result = client
+            .execute_graphql("query One { viewer { id } }", None)
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.response["errors"].is_array());
+    }
+
+    #[tokio::test]
+    async fn non_2xx_keeps_error_payload() {
+        let cfg = TrackerConfig {
+            api_key: Some("lin_api_key".to_string()),
+            url: serve_once(
+                json!({"errors":[{"message":"unauthorized"}]}),
+                "401 Unauthorized",
+                "lin_api_key",
+            )
+            .await,
+            ..Default::default()
+        };
+        let client = LinearClient::new(cfg).unwrap();
+        let result = client
+            .execute_graphql("query One { viewer { id } }", None)
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(result.response["errors"][0]["message"], "unauthorized");
     }
 }

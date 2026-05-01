@@ -28,16 +28,19 @@ Create a `WORKFLOW.md` with YAML front matter:
 ---
 tracker:
   kind: linear
-  token: $LINEAR_API_KEY
-  project_slug_id: my-project
+  api_key: $LINEAR_API_KEY
+  project_slug: my-project
 polling:
-  interval_seconds: 30
+  interval_ms: 30000
 workspace:
   root: .symphony/workspaces
 server:
   port: 8787
 codex:
+  command: codex
   sandbox: workspace-write
+  thread_sandbox: workspace-write
+  turn_sandbox_policy: workspace-write
   approval_policy: on-failure
   dynamic_linear_graphql: false
 ---
@@ -56,6 +59,9 @@ cargo run -p symphony-cli -- WORKFLOW.md
 Do not commit real `WORKFLOW.md` files that include tokens or local hostnames.
 Use environment variables for secrets. `.env*`, local workflow files, logs, and
 `.symphony/` runtime state are ignored by default.
+
+Compatibility aliases currently supported: `tracker.token`, `tracker.project_slug_id`,
+and `polling.interval_seconds`.
 
 ## Spec
 

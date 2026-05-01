@@ -2,7 +2,7 @@ use crate::redaction::redact_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
@@ -20,6 +20,8 @@ pub enum ConfigError {
     Read(#[from] std::io::Error),
     #[error("workspace root escapes workflow directory: {0}")]
     EscapingRoot(PathBuf),
+    #[error("required field is missing: {0}")]
+    MissingRequiredField(&'static str),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -42,7 +44,10 @@ impl Workflow {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let config = config.resolve(&base_dir)?;
+        let mut config = config.resolve(&base_dir)?;
+        if !body.trim().is_empty() {
+            config.agent.prompt = Some(body.clone());
+        }
         Ok(Self {
             config,
             body,
@@ -80,14 +85,44 @@ pub struct Config {
 
 impl Config {
     pub fn resolve(mut self, base_dir: &Path) -> Result<Self, ConfigError> {
-        self.tracker.token = self.tracker.token.map(|token| expand_env(&token));
+        self.tracker.api_key = resolve_secret(
+            self.tracker.api_key.as_deref(),
+            self.tracker.token.as_deref(),
+        );
+        self.tracker.token = self.tracker.api_key.clone();
         self.tracker.url = expand_env(&self.tracker.url);
+        self.tracker.project_slug = self
+            .tracker
+            .project_slug
+            .or(self.tracker.project_slug_id.clone())
+            .map(|slug| expand_env(&slug));
         self.workspace.root = resolve_path(base_dir, &self.workspace.root);
+        if self.polling.interval_ms.is_none() {
+            self.polling.interval_ms = Some(self.polling.interval_seconds.unwrap_or(30) * 1000);
+        }
         Ok(self)
     }
 
     pub fn redacted_json(&self) -> Value {
         redact_secrets(serde_json::to_value(self).unwrap_or(Value::Null))
+    }
+
+    pub fn compatibility_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.tracker.token.is_some() {
+            warnings.push("tracker.token is deprecated; use tracker.api_key".to_string());
+        }
+        if self.tracker.project_slug_id.is_some() {
+            warnings.push(
+                "tracker.project_slug_id is deprecated; use tracker.project_slug".to_string(),
+            );
+        }
+        if self.polling.interval_seconds.is_some() {
+            warnings.push(
+                "polling.interval_seconds is deprecated; use polling.interval_ms".to_string(),
+            );
+        }
+        warnings
     }
 }
 
@@ -96,7 +131,9 @@ impl Config {
 pub struct TrackerConfig {
     pub kind: String,
     pub url: String,
+    pub api_key: Option<String>,
     pub token: Option<String>,
+    pub project_slug: Option<String>,
     pub project_slug_id: Option<String>,
     pub active_states: Vec<String>,
     pub terminal_states: Vec<String>,
@@ -107,7 +144,9 @@ impl Default for TrackerConfig {
         Self {
             kind: "linear".to_string(),
             url: "https://api.linear.app/graphql".to_string(),
+            api_key: env::var("LINEAR_API_KEY").ok(),
             token: env::var("LINEAR_API_KEY").ok(),
+            project_slug: None,
             project_slug_id: None,
             active_states: vec!["in progress".to_string(), "started".to_string()],
             terminal_states: vec!["done".to_string(), "canceled".to_string()],
@@ -118,7 +157,8 @@ impl Default for TrackerConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PollingConfig {
-    pub interval_seconds: u64,
+    pub interval_ms: Option<u64>,
+    pub interval_seconds: Option<u64>,
     pub max_issues: usize,
     pub max_concurrent_agents: usize,
     pub max_concurrent_agents_per_state: usize,
@@ -130,7 +170,8 @@ pub struct PollingConfig {
 impl Default for PollingConfig {
     fn default() -> Self {
         Self {
-            interval_seconds: 30,
+            interval_seconds: Some(30),
+            interval_ms: None,
             max_issues: 50,
             max_concurrent_agents: 2,
             max_concurrent_agents_per_state: 1,
@@ -143,7 +184,7 @@ impl Default for PollingConfig {
 
 impl PollingConfig {
     pub fn interval(&self) -> Duration {
-        Duration::from_secs(self.interval_seconds)
+        Duration::from_millis(self.interval_ms.unwrap_or(30_000))
     }
 }
 
@@ -178,6 +219,7 @@ pub struct HooksConfig {
 pub struct AgentConfig {
     pub prompt: Option<String>,
     pub continuation_prompt: Option<String>,
+    pub max_concurrent_agents_by_state: BTreeMap<String, usize>,
 }
 
 impl Default for AgentConfig {
@@ -187,6 +229,7 @@ impl Default for AgentConfig {
             continuation_prompt: Some(
                 "Continue the issue. Verify and report completion.".to_string(),
             ),
+            max_concurrent_agents_by_state: BTreeMap::new(),
         }
     }
 }
@@ -194,9 +237,14 @@ impl Default for AgentConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CodexConfig {
+    pub command: Option<String>,
     pub model: Option<String>,
     pub sandbox: String,
+    pub thread_sandbox: Option<String>,
+    pub turn_sandbox_policy: Option<String>,
     pub approval_policy: String,
+    pub initialize_timeout_ms: Option<u64>,
+    pub turn_timeout_ms: Option<u64>,
     pub dynamic_linear_graphql: bool,
     pub extra: BTreeMap<String, Value>,
 }
@@ -204,9 +252,14 @@ pub struct CodexConfig {
 impl Default for CodexConfig {
     fn default() -> Self {
         Self {
+            command: None,
             model: None,
             sandbox: "workspace-write".to_string(),
+            thread_sandbox: None,
+            turn_sandbox_policy: None,
             approval_policy: "on-failure".to_string(),
+            initialize_timeout_ms: None,
+            turn_timeout_ms: None,
             dynamic_linear_graphql: false,
             extra: BTreeMap::new(),
         }
@@ -268,6 +321,58 @@ fn expand_env(input: &str) -> String {
     out
 }
 
+fn resolve_secret(preferred: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    let raw = preferred.or(fallback)?;
+    let expanded = expand_env(raw).trim().to_string();
+    if expanded.is_empty() {
+        None
+    } else {
+        Some(expanded)
+    }
+}
+
+pub fn render_template(
+    template: &str,
+    values: &BTreeMap<&str, String>,
+) -> Result<String, ConfigError> {
+    let mut required: BTreeSet<String> = BTreeSet::new();
+    let mut i = 0usize;
+    let bytes = template.as_bytes();
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            let mut j = i + 2;
+            while j + 1 < bytes.len() && !(bytes[j] == b'}' && bytes[j + 1] == b'}') {
+                j += 1;
+            }
+            if j + 1 < bytes.len() {
+                let key = template[i + 2..j].trim();
+                if !key.is_empty() {
+                    required.insert(key.to_string());
+                }
+                i = j + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    for key in &required {
+        if !values.contains_key(key.as_str()) {
+            return Err(ConfigError::MissingRequiredField(match key.as_str() {
+                "issue" => "issue",
+                "attempt" => "attempt",
+                _ => "template-variable",
+            }));
+        }
+    }
+
+    let mut out = template.to_string();
+    for (key, value) in values {
+        out = out.replace(&format!("{{{{{key}}}}}"), value);
+        out = out.replace(&format!("{{{{ {key} }}}}"), value);
+    }
+    Ok(out)
+}
+
 fn resolve_path(base_dir: &Path, path: &Path) -> PathBuf {
     let as_string = path.to_string_lossy();
     if (as_string == "~" || as_string.starts_with("~/"))
@@ -298,7 +403,7 @@ mod tests {
         )
         .unwrap();
         let workflow = Workflow::load(&path).unwrap();
-        assert_eq!(workflow.config.polling.interval_seconds, 7);
+        assert_eq!(workflow.config.polling.interval_seconds, Some(7));
         assert_eq!(workflow.body.trim(), "# Body");
         assert_eq!(workflow.config.workspace.root, dir.path().join("work"));
     }
@@ -309,5 +414,11 @@ mod tests {
         config.tracker.token = Some("secret".to_string());
         let value = config.redacted_json();
         assert_eq!(value["tracker"]["token"], "***REDACTED***");
+    }
+
+    #[test]
+    fn resolves_empty_env_secret_to_none() {
+        let resolved = resolve_secret(Some("$SYMPHONY_DOES_NOT_EXIST"), None);
+        assert!(resolved.is_none());
     }
 }

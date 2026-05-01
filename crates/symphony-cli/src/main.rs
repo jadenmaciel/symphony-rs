@@ -1,16 +1,22 @@
 use anyhow::Context;
 use async_trait::async_trait;
 use clap::{Parser, ValueEnum};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::Value;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use symphony_codex::{
     CodexDriver, DynamicToolHandler, DynamicToolResult, linear_graphql_tool_spec,
 };
-use symphony_core::{Scheduler, Workflow};
+use symphony_core::{Scheduler, Workflow, scheduler::ExecutionTarget};
 use symphony_http::HttpState;
 use symphony_linear::{IssueSource, LINEAR_GRAPHQL_TOOL_NAME, LinearClient, LinearGraphqlInput};
-use tokio::{select, sync::broadcast, time};
-use tracing::{error, info};
+use symphony_ssh::{SshError, SshHostPool};
+use tokio::{
+    select,
+    sync::{Mutex, RwLock, broadcast, mpsc},
+    time,
+};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("failed to load workflow {}", args.workflow.display()))?;
     info!(config = %workflow.config.redacted_json(), "loaded workflow");
 
-    let mut config = workflow.config;
+    let mut config = workflow.config.clone();
     if args.port.is_some() {
         config.server.port = args.port;
     }
@@ -53,23 +59,16 @@ async fn main() -> anyhow::Result<()> {
         config.server.bind = bind;
     }
 
-    let scheduler = Scheduler::new(config.clone());
     let linear =
         Arc::new(LinearClient::new(config.tracker.clone()).context("failed to initialize Linear")?);
-    let mut driver = CodexDriver::new(config.codex.clone());
-    if config.codex.dynamic_linear_graphql {
-        driver = driver.with_dynamic_tool_handler(
-            vec![linear_graphql_tool_spec()],
-            Arc::new(LinearToolHandler {
-                linear: linear.clone(),
-            }),
-        );
-    }
+    let runtime = Arc::new(RwLock::new(build_runtime(config.clone(), linear.clone())));
     let (refresh_tx, mut refresh_rx) = broadcast::channel::<()>(8);
+    let mut reload_rx = start_workflow_watcher(args.workflow.clone())?;
+    let mut last_valid_workflow = workflow;
 
     if let Some(port) = config.server.port {
         let addr = SocketAddr::new(config.server.bind, port);
-        let http_state = HttpState::new(scheduler.clone(), refresh_tx.clone());
+        let http_state = HttpState::new(runtime.read().await.scheduler.clone(), refresh_tx.clone());
         tokio::spawn(async move {
             if let Err(err) = symphony_http::serve(addr, http_state).await {
                 error!(error = %err, "http server stopped");
@@ -84,6 +83,14 @@ async fn main() -> anyhow::Result<()> {
             .list_issues()
             .await
             .context("failed to fetch Linear issues")?;
+        let (scheduler, driver, interval) = {
+            let locked = runtime.read().await;
+            (
+                locked.scheduler.clone(),
+                locked.driver.clone(),
+                locked.config.polling.interval(),
+            )
+        };
         let events = scheduler.reconcile(issues, &driver).await?;
         for event in events {
             info!(?event, "scheduler event");
@@ -92,11 +99,129 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         select! {
-            _ = time::sleep(config.polling.interval()) => {}
+            _ = time::sleep(interval) => {}
             _ = refresh_rx.recv() => {
                 info!("manual refresh requested");
             }
+            _ = reload_rx.recv() => {
+                match Workflow::load(&args.workflow) {
+                    Ok(next) => {
+                        info!(path=%args.workflow.display(), "workflow reloaded");
+                        last_valid_workflow = next.clone();
+                        let mut next_config = next.config;
+                        if args.port.is_some() {
+                            next_config.server.port = args.port;
+                        }
+                        if let Some(bind) = args.bind {
+                            next_config.server.bind = bind;
+                        }
+                        let mut locked = runtime.write().await;
+                        *locked = build_runtime(next_config, linear.clone());
+                    }
+                    Err(err) => {
+                        error!(path=%args.workflow.display(), error=%err, "workflow reload failed; keeping last-known-good");
+                        let mut locked = runtime.write().await;
+                        *locked = build_runtime(last_valid_workflow.config.clone(), linear.clone());
+                    }
+                }
+            }
         }
+    }
+}
+
+#[derive(Clone)]
+struct RuntimeState {
+    scheduler: Scheduler,
+    driver: SchedulerDriver,
+    config: symphony_core::Config,
+}
+
+fn build_runtime(config: symphony_core::Config, linear: Arc<LinearClient>) -> RuntimeState {
+    let scheduler = Scheduler::new(config.clone());
+    let mut codex = CodexDriver::new(config.codex.clone());
+    if config.codex.dynamic_linear_graphql {
+        codex = codex.with_dynamic_tool_handler(
+            vec![linear_graphql_tool_spec()],
+            Arc::new(LinearToolHandler { linear }),
+        );
+    }
+    let ssh_pool = if config.worker.ssh_hosts.is_empty() {
+        None
+    } else {
+        Some(Arc::new(Mutex::new(SshHostPool::new(
+            config.worker.ssh_hosts.clone(),
+            config.worker.max_concurrent_agents_per_host.max(1),
+        ))))
+    };
+    RuntimeState {
+        scheduler,
+        driver: SchedulerDriver { codex, ssh_pool },
+        config,
+    }
+}
+
+fn start_workflow_watcher(path: PathBuf) -> anyhow::Result<mpsc::UnboundedReceiver<()>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+    let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res| {
+        let _ = notify_tx.send(res);
+    })?;
+    watcher.watch(&path, RecursiveMode::NonRecursive)?;
+    std::mem::forget(watcher);
+    tokio::spawn(async move {
+        while let Some(res) = notify_rx.recv().await {
+            if let Ok(event) = res
+                && matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
+            {
+                time::sleep(Duration::from_millis(250)).await;
+                let _ = tx.send(());
+            }
+        }
+    });
+    Ok(rx)
+}
+
+#[derive(Clone)]
+struct SchedulerDriver {
+    codex: CodexDriver,
+    ssh_pool: Option<Arc<Mutex<SshHostPool>>>,
+}
+
+#[async_trait]
+impl symphony_core::AgentDriver for SchedulerDriver {
+    async fn start_issue(
+        &self,
+        mut assignment: symphony_core::scheduler::AgentAssignment,
+    ) -> anyhow::Result<symphony_core::scheduler::AgentOutcome> {
+        let lease = if let Some(pool) = &self.ssh_pool {
+            let mut guard = pool.lock().await;
+            match guard.acquire() {
+                Ok(lease) => Some(lease),
+                Err(SshError::NoCapacity) => {
+                    return Ok(symphony_core::scheduler::AgentOutcome::HostCapacityExhausted);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            None
+        };
+        if let Some(lease) = &lease {
+            assignment.target = ExecutionTarget::Ssh {
+                host: lease.host.clone(),
+                workspace_root: lease.workspace_root.clone(),
+            };
+        }
+        let result = symphony_core::AgentDriver::start_issue(&self.codex, assignment).await;
+        if let (Some(pool), Some(lease)) = (&self.ssh_pool, &lease)
+            && let Err(err) = pool.lock().await.release(&lease.host)
+        {
+            warn!(host=%lease.host, error=%err, "failed to release ssh lease");
+        }
+        result
+    }
+
+    async fn interrupt_issue(&self, issue_identifier: &str) -> anyhow::Result<()> {
+        symphony_core::AgentDriver::interrupt_issue(&self.codex, issue_identifier).await
     }
 }
 
