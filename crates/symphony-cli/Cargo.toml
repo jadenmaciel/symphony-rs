@@ -1,0 +1,25 @@
+[package]
+name = "symphony-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+symphony-codex = { path = "../symphony-codex" }
+symphony-core = { path = "../symphony-core" }
+symphony-http = { path = "../symphony-http" }
+symphony-linear = { path = "../symphony-linear" }
+symphony-ssh = { path = "../symphony-ssh" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "symphony"
+path = "src/main.rs"

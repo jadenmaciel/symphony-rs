@@ -1,0 +1,19 @@
+/target/
+
+# Local workflow files and secrets
+.env
+.env.*
+!.env.example
+WORKFLOW.local.md
+*.local.md
+*.secret*
+secrets/
+
+# Logs and local runtime state
+*.log
+.symphony/
+
+# OS/editor noise
+.DS_Store
+.idea/
+.vscode/
