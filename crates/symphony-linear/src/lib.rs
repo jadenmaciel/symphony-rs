@@ -39,7 +39,7 @@ pub struct LinearClient {
 
 impl LinearClient {
     pub fn new(config: TrackerConfig) -> Result<Self, LinearError> {
-        if config.token.is_none() {
+        if config.api_key.is_none() && config.token.is_none() {
             return Err(LinearError::MissingToken);
         }
         Ok(Self {
@@ -330,6 +330,7 @@ mod tests {
     async fn graphql_errors_pass_through_with_success_false() {
         let cfg = TrackerConfig {
             api_key: Some("lin_api_key".to_string()),
+            token: None,
             url: serve_once(
                 json!({"errors":[{"message":"bad query"}]}),
                 "200 OK",
@@ -351,6 +352,7 @@ mod tests {
     async fn non_2xx_keeps_error_payload() {
         let cfg = TrackerConfig {
             api_key: Some("lin_api_key".to_string()),
+            token: None,
             url: serve_once(
                 json!({"errors":[{"message":"unauthorized"}]}),
                 "401 Unauthorized",
