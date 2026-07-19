@@ -1,6 +1,7 @@
 # symphony-rs
 
-Rust implementation of the OpenAI Symphony draft orchestration spec.
+Jaden Maciel-Shapiro built this Rust implementation from the public OpenAI
+Symphony draft specification.
 
 Symphony runs a local daemon from a `WORKFLOW.md` file, reads eligible Linear
 issues, creates per-issue workspaces, and drives Codex through the app-server
